@@ -260,7 +260,10 @@ impl BaseSeqStore {
         let key = self.canon_key(path);
         if let Ok(mut m) = self.inner.lock() {
             if let Some(existing) = m.get(&key) {
-                if existing.prov == SeqProvenance::Adopted && existing.seq == seq {
+                // Same seq already held (as Adopted: keep the stronger proof;
+                // as Observed: identical entry). Either way nothing changes,
+                // so the generation must not move (TKT-d7ef3677).
+                if existing.seq == seq {
                     return;
                 }
             }
@@ -278,7 +281,14 @@ impl BaseSeqStore {
     fn record_with(&self, path: &str, seq: i64, prov: SeqProvenance) {
         let key = self.canon_key(path);
         if let Ok(mut m) = self.inner.lock() {
-            m.insert(key, SeqEntry { seq, prov });
+            let entry = SeqEntry { seq, prov };
+            // A no-op upsert (identical seq AND provenance) is not a mutation:
+            // bumping here made the periodic flush rewrite the whole map every
+            // 30 s at identical size (TKT-d7ef3677, MEASURED 17.9 MB / 30 s).
+            if m.get(&key) == Some(&entry) {
+                return;
+            }
+            m.insert(key, entry);
             self.gen.bump();
         }
     }
@@ -517,6 +527,63 @@ mod tests {
         assert_eq!(s.get("a.md"), Some(9));
         s.remove("a.md");
         assert_eq!(s.get("a.md"), None);
+    }
+
+    // ---- TKT-d7ef3677: a no-op upsert must not dirty the store ----
+    //
+    // MEASURED on Trinity v0.4.49: the periodic flush rewrote the full 17.9 MB
+    // base_seq.json every 30 s at identical size because re-recording the SAME
+    // (seq, prov) bumped the generation. A no-op upsert followed by a flush
+    // must write zero bytes.
+
+    #[test]
+    fn noop_adopted_upsert_then_flush_writes_nothing() {
+        let path = tmp_path("noop-adopted");
+        let s = BaseSeqStore::load(&crate::state_io::StateDir::for_test_file(&path.clone()));
+        s.record_adopted("a.md", 5);
+        let _c = s.flush().unwrap();
+        std::fs::remove_file(&path).unwrap();
+        s.record_adopted("a.md", 5);
+        let _c = s.flush().unwrap();
+        assert!(
+            !path.exists(),
+            "no-op adopted upsert must not trigger a write"
+        );
+    }
+
+    #[test]
+    fn noop_observed_upsert_then_flush_writes_nothing() {
+        let path = tmp_path("noop-observed");
+        let s = BaseSeqStore::load(&crate::state_io::StateDir::for_test_file(&path.clone()));
+        s.record_observed("a.md", 5);
+        let _c = s.flush().unwrap();
+        std::fs::remove_file(&path).unwrap();
+        s.record_observed("a.md", 5);
+        let _c = s.flush().unwrap();
+        assert!(
+            !path.exists(),
+            "no-op observed upsert must not trigger a write"
+        );
+    }
+
+    #[test]
+    fn changed_seq_or_provenance_still_dirties() {
+        let path = tmp_path("changed");
+        let s = BaseSeqStore::load(&crate::state_io::StateDir::for_test_file(&path.clone()));
+        s.record_observed("a.md", 5);
+        let _c = s.flush().unwrap();
+        // Observed -> Adopted at the same seq is a real (stronger) change.
+        s.record_adopted("a.md", 5);
+        assert!(s.gen.is_dirty(), "provenance upgrade must dirty");
+        let _c = s.flush().unwrap();
+        // New seq is a real change.
+        s.record_adopted("a.md", 6);
+        assert!(s.gen.is_dirty(), "seq change must dirty");
+        let _c = s.flush().unwrap();
+        // Adopted -> Observed at a different seq is a real change.
+        s.record_observed("a.md", 7);
+        assert!(s.gen.is_dirty(), "observed at a new seq must dirty");
+        let _ = std::fs::remove_file(&path);
     }
 
     // ---- Unit 1a (TKT-b25fce06) §3: T-S1..T-S3 for BaseSeqStore ----
