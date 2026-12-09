@@ -1693,36 +1693,6 @@ pub fn bootstrap(
     bootstrap_with_latch(workspace, subs, config_dir, latch)
 }
 
-/// Marker file Spotlight checks before indexing a directory tree.
-pub(crate) const NEVER_INDEX_MARKER: &str = ".metadata_never_index";
-
-/// Create an empty `.metadata_never_index` in `dir` if `dir` exists and the
-/// marker is absent. Best-effort (logs, never fails): the marker is a hint to
-/// the OS indexer, not a correctness property of the store. Returns whether the
-/// marker is present afterwards.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub(crate) fn write_never_index_marker(dir: &Path) -> bool {
-    if !dir.is_dir() {
-        return false;
-    }
-    let marker = dir.join(NEVER_INDEX_MARKER);
-    if marker.exists() {
-        return true;
-    }
-    match std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&marker)
-    {
-        Ok(_) => true,
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => true,
-        Err(e) => {
-            tracing::warn!(dir = %dir.display(), error = %e, "state_io: could not write Spotlight never-index marker");
-            false
-        }
-    }
-}
-
 fn bootstrap_with_latch(
     workspace: &Path,
     subs: &[String],
@@ -1771,13 +1741,6 @@ fn bootstrap_with_latch(
             }
         }
     }
-
-    // TKT-d7ef3677: ask Spotlight not to index the runtime root. Every flush
-    // is a tmp+rename (a new inode), and on Trinity mds_stores re-indexed the
-    // multi-MB state files continuously (MEASURED 8.6 GB written in 55 min).
-    // Best-effort: a failure here never blocks the pipeline.
-    #[cfg(target_os = "macos")]
-    write_never_index_marker(&ws.join(layout::RUNTIME_DIR_NAME));
 
     // Config scope: opened, never created (§3.2 step 5).
     match dunce::canonicalize(config_dir).and_then(|c| open_held(&c).map(|h| (c, h))) {
