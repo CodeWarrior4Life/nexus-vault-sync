@@ -669,3 +669,26 @@ fn t_cs2_30_write_side_fifo_never_blocks() {
         }
     }
 }
+
+// ---- TKT-d7ef3677: Spotlight never-index marker (best-effort) ----
+
+#[test]
+fn never_index_marker_written_once_and_idempotent() {
+    let d = tempfile::TempDir::new().unwrap();
+    assert!(super::write_never_index_marker(d.path()));
+    let m = d.path().join(super::NEVER_INDEX_MARKER);
+    assert!(m.is_file(), "marker must be created");
+    assert_eq!(std::fs::metadata(&m).unwrap().len(), 0, "marker is empty");
+    assert!(
+        super::write_never_index_marker(d.path()),
+        "second call is a no-op success"
+    );
+}
+
+#[test]
+fn never_index_marker_skips_missing_dir() {
+    let d = tempfile::TempDir::new().unwrap();
+    let missing = d.path().join("absent");
+    assert!(!super::write_never_index_marker(&missing));
+    assert!(!missing.exists(), "must not create the directory");
+}
