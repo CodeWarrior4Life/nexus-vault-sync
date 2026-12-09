@@ -536,6 +536,12 @@ impl ShadowStore {
     pub fn record(&self, path: &str, server_hash: &str) {
         let key = self.canon_key(path);
         if let Ok(mut m) = self.inner.lock() {
+            // Re-recording the hash already held is not a mutation and must
+            // not schedule a full-map rewrite (TKT-d7ef3677, MEASURED 39.5 MB
+            // shadow_hashes.json rewritten every 30 s at identical size).
+            if m.get(&key).map(String::as_str) == Some(server_hash) {
+                return;
+            }
             m.insert(key, server_hash.to_string());
             self.gen.bump();
         }
@@ -769,6 +775,26 @@ mod tests {
             !path.exists(),
             "second flush after a clean flush must be a no-op"
         );
+    }
+
+    /// TKT-d7ef3677: re-recording the SAME hash for a path is a no-op and a
+    /// following flush writes zero bytes (MEASURED on Trinity v0.4.49: the
+    /// 39.5 MB shadow_hashes.json was rewritten every 30 s at identical size).
+    #[test]
+    fn noop_record_then_flush_writes_nothing() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("shadow_hashes.json");
+        let store = ShadowStore::load(&crate::state_io::StateDir::for_test_file(&path.clone()));
+        store.record("a.md", "h");
+        let _c = store.flush().unwrap();
+        std::fs::remove_file(&path).unwrap();
+        store.record("a.md", "h");
+        let _c = store.flush().unwrap();
+        assert!(!path.exists(), "no-op record must not trigger a write");
+        // A different hash is a real change.
+        store.record("a.md", "h2");
+        let _c = store.flush().unwrap();
+        assert!(path.exists(), "changed hash must be persisted");
     }
 
     // ---- D8 (S511): NFC canonicalization + key migration ----
